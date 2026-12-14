@@ -411,7 +411,7 @@ class GitTests(unittest.TestCase):
                 if fail == asset.suffix:
                     raise subprocess.CalledProcessError(1, ["gh", "api"])
                 self.uploaded.append(asset.name)
-                result = {"id": 456, "name": asset.name,
+                result = {"id": 456, "name": asset.name.replace(" ", "."),
                           "size": asset.stat().st_size, "state": "uploaded"}
                 kind = "upload"
             else:
@@ -432,7 +432,7 @@ class GitTests(unittest.TestCase):
             "draft": False, "prerelease": False, "body": ""})
         self.assertEqual(len(calls), 5)
         for endpoint, payload, asset in calls[3:]:
-            self.assertIn("/releases/123/assets?name=System%20Beep-", endpoint)
+            self.assertIn("/releases/123/assets?name=System.Beep-", endpoint)
             self.assertIsNone(payload)
             self.assertIsNotNone(asset)
 
@@ -556,14 +556,20 @@ class WiringTests(unittest.TestCase):
         baseline = baseline.replace("ref: ${{ needs.version.outputs.tag }}",
                                     "ref: ${{ github.sha }}")
         for gate in ("setup MSBuild", "clean stale outputs", "build x64",
-                     "normalize windows output to canonical case", "upload windows binaries",
-                     "download windows binaries", "import Developer ID certificate",
+                     "normalize windows output to canonical case", "import Developer ID certificate",
                      "store notarytool credentials", "build macOS plugin (universal)",
                      "verify universal binary", "merge Windows binaries into the bundle", "codesign"):
             marker = f"      - name: {gate}\n"
             with self.subTest(gate=gate):
                 self.assertEqual(workflow.split(marker, 1)[1].split("\n      - name:", 1)[0],
                                  baseline.split(marker, 1)[1].split("\n      - name:", 1)[0])
+        # The Windows artifact hand-off is replaced by the central signer:
+        # unsigned upload -> sign-windows -> verify-signed-windows -> signed download.
+        self.assertIn("      - name: upload windows binaries\n", baseline)
+        self.assertIn("      - name: download windows binaries\n", baseline)
+        for step in ("upload unsigned windows binary", "download signed windows binary",
+                     "stage verified signed windows binary"):
+            self.assertIn(f"      - name: {step}\n", workflow)
         marker = "      - name: package, notarize & staple\n"
         native = workflow.split(marker, 1)[1].split("\n      - name:", 1)[0]
         original = baseline.split(marker, 1)[1].split("\n      - name:", 1)[0]
@@ -582,12 +588,12 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(workflow.count("uses: actions/checkout@v4"), 3)
         self.assertEqual(workflow.count("ref: ${{ github.sha }}"), 3)
         self.assertIn("group: release-publication\n  cancel-in-progress: false", workflow)
-        self.assertIn("needs: [version, build-windows]", workflow)
+        self.assertIn("needs: [version, build-windows, sign-windows, verify-signed-windows]", workflow)
         self.assertIn("needs: version", workflow)
         self.assertEqual(workflow.count("GH_TOKEN: ${{ github.token }}"), 2)
         gates = [
             "release.py preflight",
-            "build x64", "upload windows binaries", "download windows binaries",
+            "build x64", "upload unsigned windows binary", "download signed windows binary",
             "import Developer ID certificate", "store notarytool credentials",
             "build macOS plugin (universal)", "verify universal binary",
             "merge Windows binaries into the bundle",
@@ -602,7 +608,7 @@ class WiringTests(unittest.TestCase):
                          '--wait --output-format json', '"$STATUS" != "Accepted"',
                          "MACOS_DEPLOYMENT_TARGET: '11.0'", "BASE_DIR: test",
                          "PlatformToolset=v143", "WindowsTargetPlatformVersion=10.0",
-                         "runs-on: windows-latest", "windows-binaries",
+                         "runs-on: windows-latest", "stage verified signed windows binary",
                          "if-no-files-found: error",
                          "APPLE_DEVELOPER_ID_CERTIFICATE", "APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD",
                          "KEYCHAIN_PASSWORD", "NOTARYTOOL_APPLE_ID", "NOTARYTOOL_TEAM_ID",
